@@ -62,7 +62,7 @@ class Cloud(Check):
     """With a pretend GitHub: a bare repo to push to, and a gh that answers from files."""
     def setUp(self):
         super().setUp(); self.t = self.d.parent; self.far = self.t / "far.git"; subprocess.run(["git", "init", "-q", "--bare", self.far], check=True); git(self.d, "remote", "add", "origin", str(self.far))
-        b = self.t / "bin"; b.mkdir(); (b / "gh").write_text('#!/bin/sh\ncase "$1 $2" in "repo view") echo \'{"defaultBranchRef":{"name":"main"},"visibility":"PRIVATE","nameWithOwner":"o/app"}\';; "run list") cat "$GH_RUNS";; "run view") printf "job\\tstep\\t2026-12-26T00:00:00Z Error: it broke\\n";; esac\n'); (b / "gh").chmod(0o755)
+        b = self.t / "bin"; b.mkdir(); (b / "gh").write_text('#!/bin/sh\ncase "$1 $2" in "repo view") echo \'{"defaultBranchRef":{"name":"main"},"visibility":"PRIVATE","nameWithOwner":"o/app"}\';; "run list") cat "$GH_RUNS";; "run view") cat "$GH_RUNS.log";; esac\n'); (b / "gh").chmod(0o755)
         self.runs = self.t / "runs.json"; self.write("a | quick | * | . | true\n"); w = self.d / ".github/workflows"; w.mkdir(parents=True); self.flow = w / "c.yml"; self.flow.write_text("on: push\n")
         self.old = dict(os.environ); os.environ.update(PATH=f"{b}:{os.environ['PATH']}", GH_RUNS=str(self.runs), CHECK_SETTLE="0"); self.addCleanup(lambda: (os.environ.clear(), os.environ.update(self.old)))
     def said(self, how): self.runs.write_text('[{"databaseId":1,"status":"completed","conclusion":"%s","workflowName":"Checks","url":"u"}]' % how)
@@ -72,7 +72,10 @@ class Cloud(Check):
     def test_never_a_mac_without_asking(self): self.flow.write_text("jobs:\n  a:\n    runs-on: macos-latest\n"); self.commit("work"); c, o = self.check("cloud"); self.assertEqual(c, 2); self.assertIn("--allow-mac", o); self.assertEqual(self.pushed(), "")
     def test_a_pass_and_a_failure(self):
         self.commit("work"); self.said("success"); c, o = self.check("cloud"); self.assertEqual(c, 0, o); self.assertIn("All passed", o); self.assertIn("work", self.pushed()); self.assertNotIn("main", self.pushed())
-        self.said("failure"); c, o = self.check("cloud"); self.assertEqual(c, 1); self.assertIn("Error: it broke", o)
+        z = "2026-12-26T00:00:00.1Z "
+        pathlib.Path(f"{self.runs}.log").write_text("".join(f"{j}\tstep\t{z}{l}\n" for j, l in [("web", "Downloading a browser, error rate 0%"), ("web", "FAIL  e2e   3.0 s"), ("web", "--- e2e: npm test"), ("web", "Error: it broke"), ("web", "0 passed, 1 failed in 3 s"), ("web", "Cleaning up"), ("api", "Error: no such package")]))
+        self.said("failure"); c, o = self.check("cloud"); self.assertEqual(c, 1); self.assertIn("=== web\nFAIL  e2e", o); self.assertIn("Error: it broke", o); self.assertIn("=== api\nError: no such package", o)
+        for noise in ("Downloading", "Cleaning up"): self.assertNotIn(noise, o)
 # Cloud only adds its own tests
 for n in [n for n in dir(Check) if n.startswith("test_")]: setattr(Cloud, n, None)
 

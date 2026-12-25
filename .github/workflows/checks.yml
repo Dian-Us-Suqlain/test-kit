@@ -12,6 +12,7 @@ on:
       browsers: { type: string, default: "", description: "Playwright browsers: chromium, webkit, firefox" }
       setup: { type: string, default: "", description: "Commands to run before the checks" }
       env: { type: string, default: "", description: "Lines of NAME=value for the checks. Never a secret: use test values" }
+      evidence: { type: string, default: "", description: "Files to keep for three days when a check fails, such as test-results" }
       minutes: { type: number, default: 15 }
       kit: { type: string, default: "v1", description: "Version of the test kit" }
 permissions:
@@ -21,9 +22,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.minutes }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { fetch-depth: 0, persist-credentials: false }
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { repository: Dian-Us-Suqlain/test-kit, ref: "${{ inputs.kit }}", path: .test-kit, persist-credentials: false }
       - name: Keep the kit out of the project
         run: mv .test-kit "$RUNNER_TEMP/test-kit"
@@ -32,18 +33,18 @@ jobs:
         env: { VERSION: "${{ inputs.postgres }}" }
         run: docker run -d --name pg -e POSTGRES_PASSWORD=postgres -p 5432:5432 "postgres:$VERSION-alpine" -c fsync=off -c full_page_writes=off > /dev/null
       - if: inputs.python != ''
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with: { python-version: "${{ inputs.python }}" }
       - if: inputs.python != ''
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/test-kit/venv
           key: venv-${{ runner.os }}-${{ inputs.python }}-${{ hashFiles('**/requirements*.txt') }}
       - if: inputs.java != ''
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with: { distribution: temurin, java-version: "${{ inputs.java }}" }
       - if: inputs.node != ''
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ inputs.node-version }}
           cache: npm
@@ -53,7 +54,7 @@ jobs:
         working-directory: ${{ inputs.node }}
         run: npm ci --no-audit --no-fund --loglevel=error
       - if: inputs.browsers != ''
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/ms-playwright
           key: browsers-${{ runner.os }}-${{ inputs.browsers }}-${{ hashFiles('**/package-lock.json') }}
@@ -79,3 +80,6 @@ jobs:
       - name: Checks
         env: { ONLY: "${{ inputs.only }}" }
         run: python3 "$RUNNER_TEMP/test-kit/bin/check" full --only "$ONLY"
+      - if: failure() && inputs.evidence != ''
+        uses: actions/upload-artifact@v7
+        with: { name: "evidence-${{ github.job }}-${{ strategy.job-index }}-${{ hashFiles('checks.txt') }}", path: "${{ inputs.evidence }}", retention-days: 3, if-no-files-found: ignore }

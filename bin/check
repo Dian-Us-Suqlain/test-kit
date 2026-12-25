@@ -142,6 +142,22 @@ def local(root, a):
     return 1 if bad else 0
 
 
+def told(log):
+    """What a failed run said, by job. A line of GitHub's log is: job, step, time and text."""
+    jobs = {}
+    for line in log.splitlines():
+        part = line.split("\t")
+        jobs.setdefault(part[0], []).append(re.sub(r"^\ufeff?\S+Z ", "", ANSI.sub("", part[-1])))
+    for job, lines in jobs.items():
+        own = [i for i, l in enumerate(lines) if re.match(r"(PASS|FAIL|SKIP)  \S+ +[\d.]+ s", l)]
+        # Our own report when the checks got to run, else whatever went wrong before them
+        if own:
+            end = next((i for i, l in enumerate(lines) if i > own[-1] and re.match(r"\d+ passed, \d+ failed", l)), len(lines) - 1)
+            jobs[job] = [l for l in lines[own[0]:end + 1] if l.strip()]
+        else: jobs[job] = decisive([l for l in lines if l.strip() and not re.match(r"##\[(group|endgroup)|\^?\[\[|shell:|env:|\|[\s■]*\|", l)])
+    return jobs
+
+
 def cloud(root, a):
     if not shutil.which("gh"): stop("`check cloud` needs the GitHub command line tool, gh.")
     code, branch, _ = sh("git", "symbolic-ref", "--short", "HEAD", cwd=root)
@@ -174,10 +190,7 @@ def cloud(root, a):
         print(f"{'PASS' if ok else 'FAIL'}  {r['workflowName']}  {r['conclusion']}  {r['url']}")
         if ok: continue
         log = sh("gh", "run", "view", str(r["databaseId"]), "--log-failed", cwd=root)[1]
-        # Each line is: job, step, time and text
-        lines = [re.sub(r"^\S+Z ", "", ANSI.sub("", l.split("\t")[-1])) for l in log.splitlines()]
-        lines = [l for l in lines if l.strip() and not l.startswith(("##[group]", "##[endgroup]", "shell:", "env:"))]
-        print("\n".join(l[:300] for l in decisive(lines, 60)))
+        for job, lines in told(log).items(): print(f"\n=== {job}\n" + "\n".join(l[:300] for l in lines))
     print(f"\n{'Something failed' if bad else 'All passed'} on GitHub in {time.time() - start:.0f} s")
     return 1 if bad else 0
 
