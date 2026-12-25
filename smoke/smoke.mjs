@@ -56,7 +56,9 @@ function add(href, from) {
   if (file || (folder !== "/" && n >= Number(o["per-folder"])) || known.size - unvisited.length > Number(o.max)) { unvisited.push([key, from]); return; }
   folders.set(folder, n + 1); queue.push([key, from]);
 }
-const report = (page, width, what) => { if (!ignore?.test(what)) problems.push(`${page}${width ? ` (${width} wide)` : ""}: ${what}`); };
+// Vercel's visitor counter exists only on Vercel
+const elsewhere = /\/_vercel\/(insights|speed-insights)\//;
+const report = (page, width, what) => { if (!ignore?.test(what) && !elsewhere.test(what)) problems.push({ page, where: `${page}${width ? ` (${width} wide)` : ""}`, what }); };
 
 async function open(key, from) {
   for (const width of widths) {
@@ -100,6 +102,8 @@ await browser.close();
 const ask = unvisited.slice(0, 300);
 for (let i = 0; i < ask.length; i += 8) await Promise.all(ask.slice(i, i + 8).map(async ([key, from]) => { const s = await answers(new URL(key, base)); if (!s || s >= 400) report(key, 0, `answers ${s || "nothing"}, linked from ${from}`); }));
 stop();
-for (const p of problems) console.log(`error  ${p}`);
-console.log(`${visited} pages opened at ${widths.join(" and ")} wide, ${ask.length} more only asked for${unvisited.length > ask.length ? `, ${unvisited.length - ask.length} not looked at` : ""}: ${problems.length || "no"} problem${problems.length === 1 ? "" : "s"}`);
-process.exit(problems.length ? 1 : 0);
+// The same fault on every page is one fault: named once, with the first page and how many more. A page that is itself dead or empty is always named.
+const kinds = Map.groupBy(problems, (p) => (/^(answers|didn't open|the page is empty|no title)/.test(p.what) ? `${p.page} ` : "") + p.what);
+for (const on of kinds.values()) { const what = on[0].what, more = new Set(on.map((p) => p.page)).size - 1; console.log(`error  ${on[0].where}: ${what}${more ? ` (and on ${more} more page${more === 1 ? "" : "s"})` : on.length > 1 && on.length === widths.length ? " (at every width)" : ""}`); }
+console.log(`${visited} pages opened at ${widths.join(" and ")} wide, ${ask.length} more only asked for${unvisited.length > ask.length ? `, ${unvisited.length - ask.length} not looked at` : ""}: ${kinds.size || "no"} problem${kinds.size === 1 ? "" : "s"}`);
+process.exit(kinds.size ? 1 : 0);

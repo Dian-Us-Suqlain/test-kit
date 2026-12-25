@@ -70,6 +70,6 @@ Nothing. The workflow runs on Linux only and stops after 15 minutes. Public repo
 
 It also refuses to push `main`, because that can release something.
 
-## Its own tests
+## Changing the kit
 
-`bin/check full`
+Run `bin/check full`. Projects use the `v1` branch, so a change reaches them only with `git push origin main:v1`, after `main` has passed on GitHub.
