@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""One command to check any project. Needs only Python 3.9 and git (and gh for `check cloud`).
+
+  check quick            the fast checks, only for files that changed
+  check full             every check
+  check cloud            push this work branch, wait for GitHub's run, print the outcome
+  check list             what checks.txt holds
+
+  --only a,b   only these checks or groups ("web" is every check named web:...)
+  --jobs N     how many at once        --timeout S   the most seconds for one check
+"""
+import argparse, concurrent.futures as cf, fnmatch, json, os, pathlib, re, shutil, signal, subprocess, sys, threading, time
+
+SETTLE = float(os.environ.get("CHECK_SETTLE", 20))  # seconds in which GitHub may still start a second workflow
+SKIP = 77  # a command that can't run here exits with 77 and says why on its last line
+ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+TROUBLE = re.compile(r"error|fail|✘|✗|✖|×|assert|expected|received|traceback|exception|not ok|panic", re.I)
+LOCKS = ("checks.txt", "package-lock.json", "requirements*.txt", "Package.resolved")
+KIT = pathlib.Path(__file__).resolve().parent.parent  # commands can use $KIT
+running, stopping = set(), threading.Event()
+
+
+def sh(*cmd, cwd=None):
+    r = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+
+def stop(why, code=2):
+    print(why); sys.exit(code)
+
+
+def load(root):
+    """Stages of checks. A line of dashes means: finish everything above before starting what is below."""
+    path = root / "checks.txt"
+    if not path.exists(): stop(f"No checks.txt in {root}. See the test-kit README for the format.")
+    stages, names = [[]], set()
+    for n, line in enumerate(path.read_text().splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"): continue
+        if set(line) == {"-"}: stages.append([]); continue
+        part = [p.strip() for p in line.split("|", 4)]
+        if len(part) != 5 or not all(part) or part[1] not in ("quick", "full"):
+            stop(f"checks.txt line {n}: expected  name | quick or full | files | folder | command")
+        if part[0] in names: stop(f"checks.txt line {n}: the name {part[0]} is used twice")
+        names.add(part[0])
+        if not (root / part[3]).is_dir(): stop(f"checks.txt line {n}: no folder {part[3]}")
+        stages[-1].append(dict(name=part[0], lane=part[1], files=[f.strip() for f in part[2].split(",")], cwd=root / part[3], cmd=part[4]))
+    return [s for s in stages if s]
+
+
+def changed(root):
+    """Files changed since the work left the main branch, saved or not. None when that can't be known."""
+    base = None
+    for ref in ("origin/HEAD", "origin/main", "origin/master", "main", "master"):
+        code, out, _ = sh("git", "merge-base", "HEAD", ref, cwd=root)
+        if code == 0: base = out; break
+    if not base: return None
+    a, b = sh("git", "diff", "--name-only", "--no-renames", "--relative", base, cwd=root), sh("git", "ls-files", "--others", "--exclude-standard", cwd=root)
+    if a[0] or b[0]: return None
+    return sorted(set(a[1].splitlines() + b[1].splitlines()))
+
+
+def touches(check, files):
+    if any(fnmatch.fnmatch(f, l) or fnmatch.fnmatch(f, "*/" + l) for f in files for l in LOCKS): return True
+    return any(fnmatch.fnmatch(f, g) for f in files for g in check["files"])
+
+
+def kill(p):
+    """Ends everything a check started, also a server it left behind, and waits until it is gone."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try: os.killpg(p.pid, sig)
+        except (ProcessLookupError, PermissionError): return
+        for _ in range(60):
+            p.poll()
+            try: os.killpg(p.pid, 0)
+            except (ProcessLookupError, PermissionError): return
+            time.sleep(0.05)
+
+
+def run(check, logs, limit):
+    log, t = logs / (re.sub(r"[^\w.-]", "-", check["name"]) + ".log"), time.time()
+    if stopping.is_set(): return dict(check, result="SKIP", why="stopped", secs=0, log=log)
+    with open(log, "wb") as f:
+        p = subprocess.Popen(["bash", "-o", "pipefail", "-c", check["cmd"]], cwd=check["cwd"], stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True, env={**os.environ, "KIT": str(KIT)})
+        running.add(p)
+        try: code, why = p.wait(limit), ""
+        except subprocess.TimeoutExpired: code, why = 1, f"stopped after {limit} s"
+        finally: kill(p); running.discard(p)
+    lines = [l for l in ANSI.sub("", log.read_text(errors="replace")).splitlines() if l.strip()]
+    if code == SKIP: why = lines[-1].strip() if lines else "no reason given"
+    return dict(check, result="PASS" if code == 0 else "SKIP" if code == SKIP else "FAIL", why=why, secs=time.time() - t, log=log, lines=lines)
+
+
+def decisive(lines, most=40):
+    """The lines that say what went wrong, without the thousands that don't."""
+    if len(lines) <= most: return lines
+    tail = lines[-15:]
+    hits = [l for l in lines[:-15] if TROUBLE.search(l)][: most - 15]
+    return hits + ["   ..."] + tail
+
+
+def local(root, a):
+    stages, only = load(root), [o.strip() for o in a.only.split(",") if o.strip()]
+    every = [c for s in stages for c in s]
+    def named(c): return not only or any(c["name"] == o or c["name"].startswith(o + ":") for o in only)
+    unknown = [o for o in only if not any(c["name"] == o or c["name"].startswith(o + ":") for c in every)]
+    if unknown: stop("No check called " + ", ".join(unknown) + ". There are: " + ", ".join(c["name"] for c in every))
+    if a.mode == "list":
+        for c in every: print(f"{c['lane']:5}  {c['name']:18} {c['cmd']}")
+        return 0
+    pick, left = (lambda c: named(c)), []
+    if a.mode == "quick":
+        files = changed(root)
+        if files == [] and not only: print("Nothing has changed since the main branch. Use `check full` to run everything."); return 0
+        pick = lambda c: named(c) and c["lane"] == "quick" and (files is None or bool(only) or touches(c, files))
+        left = [c["name"] for c in every if named(c) and not pick(c)]
+    stages = [[c for c in s if pick(c)] for s in stages]
+    if not any(stages): print("No quick check covers what changed. Left for `check full`: " + ", ".join(left)); return 0
+    ci = bool(os.environ.get("CI"))
+    logs = pathlib.Path(os.environ.get("CHECK_LOGS") or pathlib.Path.home() / ".cache/test-kit" / re.sub(r"[^\w.-]", "-", str(root).strip("/"))[-90:])
+    shutil.rmtree(logs, ignore_errors=True); logs.mkdir(parents=True)
+    jobs, start, done = a.jobs or (os.cpu_count() if ci else max(1, min(3, (os.cpu_count() or 2) // 2))), time.time(), []
+    def end(*_):
+        stopping.set()
+        for p in list(running): kill(p)
+        os._exit(130)
+    signal.signal(signal.SIGINT, end); signal.signal(signal.SIGTERM, end)
+    with cf.ThreadPoolExecutor(jobs) as pool:
+        for stage in stages:
+            for f in cf.as_completed([pool.submit(run, c, logs, a.timeout) for c in stage]):
+                r = f.result(); done.append(r)
+                print(f"{r['result']}  {r['name']:18} {r['secs']:6.1f} s" + (f"  {r['why']}" if r["why"] else ""), flush=True)
+    bad = [r for r in done if r["result"] == "FAIL" or (ci and r["result"] == "SKIP")]
+    for r in bad:
+        print(f"\n--- {r['name']}: {r['cmd']}\n" + "\n".join(l[:300] for l in decisive(r.get("lines", []))) + f"\n(all of it: {r['log']})")
+    n = {k: sum(r["result"] == k for r in done) for k in ("PASS", "FAIL", "SKIP")}
+    line = f"{n['PASS']} passed, {n['FAIL']} failed" + (f", {n['SKIP']} not run" if n["SKIP"] else "") + f" in {time.time() - start:.0f} s"
+    print("\n" + line + (". Left for `check full`: " + ", ".join(left) if left else ""))
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write("| Check | Result | Seconds |\n|---|---|---|\n" + "".join(f"| {r['name']} | {r['result']} {r['why']} | {r['secs']:.0f} |\n" for r in done) + f"\n{line}\n")
+    return 1 if bad else 0
+
+
+def cloud(root, a):
+    if not shutil.which("gh"): stop("`check cloud` needs the GitHub command line tool, gh.")
+    code, branch, _ = sh("git", "symbolic-ref", "--short", "HEAD", cwd=root)
+    if code: stop("Not on a branch.")
+    code, out, err = sh("gh", "repo", "view", "--json", "defaultBranchRef,visibility,nameWithOwner", cwd=root)
+    if code: stop("GitHub didn't answer: " + err)
+    repo = json.loads(out)
+    if branch in (repo["defaultBranchRef"]["name"], "main", "master"): stop(f"This is {branch}. Pushing it can release something, so `check cloud` only works on a work branch.")
+    if sh("git", "status", "--porcelain", cwd=root)[1]: stop("There are uncommitted changes, and GitHub would test without them. Commit them to this work branch first.")
+    flows = list((root / ".github/workflows").glob("*.y*ml"))
+    if not flows: stop("This project has no GitHub workflow yet. See the test-kit README.")
+    if repo["visibility"] != "PUBLIC" and not a.allow_mac and any(re.search(r"^\s*(runs-on|os):.*(macos|windows)", f.read_text(), re.M | re.I) for f in flows):
+        stop("A workflow here uses a Mac or Windows runner, which uses up a private repo's free allowance quickly. Add --allow-mac if that is meant.")
+    sha = sh("git", "rev-parse", "HEAD", cwd=root)[1]
+    code, _, err = sh("git", "push", "-u", "origin", f"HEAD:refs/heads/{branch}", cwd=root)
+    if code: stop("The push was refused:\n" + err, 1)
+    print(f"Pushed {branch} ({sha[:7]}) to {repo['nameWithOwner']}. Waiting for GitHub.", flush=True)
+    start, runs = time.time(), []
+    while True:
+        code, out, _ = sh("gh", "run", "list", "--commit", sha, "--json", "databaseId,status,conclusion,workflowName,url", cwd=root)
+        runs = json.loads(out) if code == 0 and out else runs
+        # A second workflow can start a little after the first
+        if runs and all(r["status"] == "completed" for r in runs) and time.time() - start > SETTLE: break
+        if not runs and time.time() - start > 120: stop("GitHub started no run for this commit. Does the workflow run on pushes to work branches?", 1)
+        if time.time() - start > a.wait: stop(f"Still running after {a.wait // 60} minutes: " + ", ".join(r["url"] for r in runs), 1)
+        time.sleep(10)
+    bad = False
+    for r in runs:
+        ok = r["conclusion"] in ("success", "skipped", "neutral"); bad |= not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {r['workflowName']}  {r['conclusion']}  {r['url']}")
+        if ok: continue
+        log = sh("gh", "run", "view", str(r["databaseId"]), "--log-failed", cwd=root)[1]
+        # Each line is: job, step, time and text
+        lines = [re.sub(r"^\S+Z ", "", ANSI.sub("", l.split("\t")[-1])) for l in log.splitlines()]
+        lines = [l for l in lines if l.strip() and not l.startswith(("##[group]", "##[endgroup]", "shell:", "env:"))]
+        print("\n".join(l[:300] for l in decisive(lines, 60)))
+    print(f"\n{'Something failed' if bad else 'All passed'} on GitHub in {time.time() - start:.0f} s")
+    return 1 if bad else 0
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("mode", choices=["quick", "full", "cloud", "list"]); p.add_argument("--only", default="")
+    p.add_argument("--jobs", type=int, default=0); p.add_argument("--timeout", type=int, default=900)
+    p.add_argument("--wait", type=int, default=1800); p.add_argument("--allow-mac", action="store_true")
+    a = p.parse_args()
+    here = pathlib.Path.cwd().resolve()
+    root = next((d for d in (here, *here.parents) if (d / "checks.txt").exists() or (d / ".git").exists()), here)
+    sys.exit(cloud(root, a) if a.mode == "cloud" else local(root, a))
+
+
+if __name__ == "__main__": main()

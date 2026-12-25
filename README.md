@@ -1,0 +1,75 @@
+# test-kit
+
+One command to check any project, on your computer or on GitHub, without watching it.
+
+```
+check quick     the fast checks, only for the files that changed
+check full      every check
+check cloud     pushes this work branch, waits for GitHub, prints the outcome
+```
+
+It runs independent checks side by side, prints one line for each, and shows only the lines that explain a failure:
+
+```
+PASS  web:lint              6.1 s
+PASS  web:unit              4.8 s
+FAIL  web:types             9.0 s
+
+--- web:types: npx tsc --noEmit
+src/cart.ts(12,7): error TS2322: Type 'string' is not assignable to type 'number'.
+(all of it: ~/.cache/test-kit/.../web-types.log)
+
+2 passed, 1 failed in 9 s
+```
+
+## Add it to a project
+
+**1. `checks.txt`** in the project's main folder:
+
+```
+# name | quick or full | files it depends on | folder | command
+web:types | quick | web/* | web | npx tsc --noEmit
+web:unit  | quick | web/* | web | npm test
+---
+web:build | full  | web/* | web | npm run build
+```
+
+- `*` also matches folders inside folders. Several patterns are separated by commas.
+- A line of dashes means: finish everything above first. Use it when two checks would write to the same folder.
+- `web:` is a group: `--only web` runs all of it.
+- A command that can't run here ends with code 77 and says why on its last line. That counts as "not run", and on GitHub as a failure.
+- `$KIT` is this folder. `$KIT/bin/venv requirements.txt python ...` runs Python with those packages, installed once and reused.
+
+**2. `.github/workflows/checks.yml`**:
+
+```yaml
+name: Checks
+on: { push: { paths-ignore: ["docs/**", "**.md"] }, workflow_dispatch: {} }
+concurrency: { group: "checks-${{ github.ref }}", cancel-in-progress: true }
+jobs:
+  web:
+    uses: Dian-Us-Suqlain/test-kit/.github/workflows/checks.yml@v1
+    with: { only: web, node: web }
+```
+
+Other inputs: `python`, `java`, `postgres`, `browsers`, `setup`, `env`, `minutes`. They are described in [the workflow](.github/workflows/checks.yml). Never put a secret in `env`.
+
+## Open every page
+
+`smoke/smoke.mjs` follows the links of a website at phone and desktop width. It fails on script errors, dead links, missing pictures, empty pages and sideways scrolling.
+
+```
+node $KIT/smoke/smoke.mjs --url http://localhost:3000 --start "npm start"
+```
+
+Pages in the same folder, such as hundreds of products, are sampled: four are opened and the rest are only asked whether they answer (`--per-folder`). `--ignore` takes a pattern for known faults and `--state` a saved Playwright sign-in.
+
+## What it costs
+
+Nothing. The workflow runs on Linux only and stops after 15 minutes. Public repos are free. Private repos share GitHub's free monthly allowance, about 2,000 Linux minutes. Without a payment card on the account, GitHub stops at the limit instead of charging. `check cloud` refuses Mac and Windows runners in a private repo unless you add `--allow-mac`.
+
+It also refuses to push `main`, because that can release something.
+
+## Its own tests
+
+`bin/check full`

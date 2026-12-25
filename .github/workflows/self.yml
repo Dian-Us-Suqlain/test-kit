@@ -1,0 +1,6 @@
+name: The kit itself
+on: { push: {}, workflow_dispatch: {} }
+jobs:
+  kit:
+    uses: ./.github/workflows/checks.yml
+    with: { node: smoke, browsers: chromium, kit: "${{ github.sha }}" }

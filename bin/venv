@@ -1,0 +1,22 @@
+#!/bin/sh
+# Runs a command with a Python that has these requirements. Made once, then reused by every session and project.
+#   venv apps/api/requirements.txt python manage.py test
+set -e
+req="$1"; shift
+[ -f "$req" ] || { echo "No file $req"; exit 2; }
+base="${VENV_PYTHON:-python3}"
+key=$( { "$base" -V; cat "$req"; } | (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-16)
+dir="$HOME/.cache/test-kit/venv/$key"
+if [ ! -f "$dir/ready" ]; then
+  # Two checks may ask at the same moment: the first one makes it, the other waits
+  mkdir -p "$(dirname "$dir")"
+  if mkdir "$dir.making" 2>/dev/null; then
+    trap 'rm -rf "$dir.making"' EXIT; trap 'exit 130' INT TERM
+    rm -rf "$dir"; "$base" -m venv "$dir"
+    "$dir/bin/python" -m pip install -q --disable-pip-version-check -r "$req"
+    touch "$dir/ready"; rmdir "$dir.making"; trap - EXIT
+  else
+    n=0; while [ ! -f "$dir/ready" ]; do n=$((n+1)); [ $n -lt 300 ] || { echo "Waited 5 minutes for $dir. If nothing is making it, delete $dir.making"; exit 1; }; sleep 1; done
+  fi
+fi
+PATH="$dir/bin:$PATH" VIRTUAL_ENV="$dir" exec "$@"

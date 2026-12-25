@@ -1,0 +1,81 @@
+# The one workflow every project shares. It runs the project's own checks.txt, on Linux only.
+name: Project checks
+on:
+  workflow_call:
+    inputs:
+      only: { type: string, default: "", description: "Checks or groups, as in `check full --only`" }
+      node: { type: string, default: "", description: "Folder with package-lock.json" }
+      node-version: { type: string, default: "22" }
+      python: { type: string, default: "", description: "Python version, when the project needs one" }
+      java: { type: string, default: "", description: "Java version, when the project needs one" }
+      postgres: { type: string, default: "", description: "Postgres version. Answers on port 5432, user and password postgres" }
+      browsers: { type: string, default: "", description: "Playwright browsers: chromium, webkit, firefox" }
+      setup: { type: string, default: "", description: "Commands to run before the checks" }
+      env: { type: string, default: "", description: "Lines of NAME=value for the checks. Never a secret: use test values" }
+      minutes: { type: number, default: 15 }
+      kit: { type: string, default: "v1", description: "Version of the test kit" }
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.minutes }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { repository: Dian-Us-Suqlain/test-kit, ref: "${{ inputs.kit }}", path: .test-kit, persist-credentials: false }
+      - name: Keep the kit out of the project
+        run: mv .test-kit "$RUNNER_TEMP/test-kit"
+      - if: inputs.postgres != ''
+        name: Postgres
+        env: { VERSION: "${{ inputs.postgres }}" }
+        run: docker run -d --name pg -e POSTGRES_PASSWORD=postgres -p 5432:5432 "postgres:$VERSION-alpine" -c fsync=off -c full_page_writes=off > /dev/null
+      - if: inputs.python != ''
+        uses: actions/setup-python@v5
+        with: { python-version: "${{ inputs.python }}" }
+      - if: inputs.python != ''
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/test-kit/venv
+          key: venv-${{ runner.os }}-${{ inputs.python }}-${{ hashFiles('**/requirements*.txt') }}
+      - if: inputs.java != ''
+        uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "${{ inputs.java }}" }
+      - if: inputs.node != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+          cache-dependency-path: ${{ inputs.node }}/package-lock.json
+      - if: inputs.node != ''
+        name: Packages
+        working-directory: ${{ inputs.node }}
+        run: npm ci --no-audit --no-fund --loglevel=error
+      - if: inputs.browsers != ''
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: browsers-${{ runner.os }}-${{ inputs.browsers }}-${{ hashFiles('**/package-lock.json') }}
+      - if: inputs.browsers != ''
+        name: Browsers
+        env: { BROWSERS: "${{ inputs.browsers }}", FOLDER: "${{ inputs.node }}" }
+        run: |
+          # The project's own Playwright when it has one, else the kit's
+          if [ -n "$FOLDER" ] && [ -d "$FOLDER/node_modules/playwright" ]; then cd "$FOLDER"
+          else cd "$RUNNER_TEMP/test-kit/smoke" && npm ci --no-audit --no-fund --loglevel=error; fi
+          npx playwright install --with-deps $BROWSERS
+      - if: inputs.postgres != ''
+        name: Wait for Postgres
+        run: for i in $(seq 60); do docker exec pg pg_isready -h localhost -U postgres > /dev/null && exit 0; sleep 1; done; docker logs pg; exit 1
+      - if: inputs.env != ''
+        name: Settings
+        env: { LINES: "${{ inputs.env }}" }
+        run: printf '%s\n' "$LINES" >> "$GITHUB_ENV"
+      - if: inputs.setup != ''
+        name: Setup
+        env: { SETUP: "${{ inputs.setup }}" }
+        run: bash -eo pipefail -c "$SETUP"
+      - name: Checks
+        env: { ONLY: "${{ inputs.only }}" }
+        run: python3 "$RUNNER_TEMP/test-kit/bin/check" full --only "$ONLY"
