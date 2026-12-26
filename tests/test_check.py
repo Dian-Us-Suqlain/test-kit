@@ -1,4 +1,4 @@
-"""The kit's own tests: python3 -m unittest discover -s tests"""
+"""The kit's own tests: python3 -m unittest discover -s tests (checks.txt runs its classes side by side)"""
 import os, pathlib, signal, subprocess, sys, tempfile, time, unittest
 KIT = pathlib.Path(__file__).resolve().parent.parent
 def git(d, *a): return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *a], cwd=d, check=True, capture_output=True, text=True).stdout
@@ -50,6 +50,24 @@ class Check(unittest.TestCase):
     def test_stopping_check_stops_its_checks(self):
         self.write("a | quick | * | . | sleep 33.3\n"); p = subprocess.Popen([sys.executable, str(KIT / "bin/check"), "full"], cwd=self.d, env=os.environ | {"CHECK_LOGS": str(self.logs)}, stdout=subprocess.DEVNULL)
         time.sleep(1); p.send_signal(signal.SIGTERM); p.wait(10); self.assertEqual(subprocess.run(["pgrep", "-f", "sleep 33.3"], capture_output=True).stdout, b"")
+    def test_a_closed_window_stops_the_checks_too(self):
+        self.write("a | quick | * | . | sleep 34.4\n"); p = subprocess.Popen([sys.executable, str(KIT / "bin/check"), "full"], cwd=self.d, env=os.environ | {"CHECK_LOGS": str(self.logs)}, stdout=subprocess.DEVNULL)
+        time.sleep(1); p.send_signal(signal.SIGHUP); p.wait(10); self.assertEqual(subprocess.run(["pgrep", "-f", "sleep 34.4"], capture_output=True).stdout, b"")
+    def test_two_runs_at_once_keep_their_own_logs(self):
+        self.write("slow | full | * | . | sleep 2; echo the slow one; exit 1\nfast | quick | * | . | true\n"); p = subprocess.Popen([sys.executable, str(KIT / "bin/check"), "full", "--only", "slow"], cwd=self.d, env=os.environ | {"CHECK_LOGS": str(self.logs)}, stdout=subprocess.PIPE, text=True)
+        time.sleep(0.7); self.assertEqual(self.check("full", "--only", "fast")[0], 0); o = p.communicate(timeout=10)[0]; self.assertIn("the slow one", o); self.assertIn("0 passed, 1 failed", o)
+        self.check("full", "--only", "fast"); self.assertEqual(len(list(self.logs.iterdir())), 1)
+    def test_a_check_can_have_its_own_minutes(self):
+        self.write("a | full 40 | * | . | sleep 1.2\n"); self.assertEqual(self.check("full")[0], 0); self.assertIn("stopped after 1 s", self.check("full", "--timeout", "1")[1])
+        self.write("a | full 0 | * | . | true\n"); self.assertEqual(self.check("full")[0], 2)
+    def test_the_end_of_the_job_is_kept_free_to_say_what_hung(self):
+        self.write("a | full 40 | * | . | sleep 35.5\n---\nb | full | * | . | true\n"); os.environ["CHECK_UNTIL"] = str(int(time.time()) + 3); self.addCleanup(os.environ.pop, "CHECK_UNTIL")
+        c, o = self.check("full", ci=True); self.assertEqual(c, 1); self.assertRegex(o, r"FAIL  a .*stopped after [123] s"); self.assertRegex(o, "SKIP  b .*no time was left")
+    def test_quick_sees_names_with_accents(self):
+        self.write(self.TWO); self.commit("work"); (self.d / "web/café.ts").write_text("x"); self.assertIn("PASS  web:a", self.check("quick")[1])
+    def test_failing_tests_are_named_before_noise(self):
+        (self.d / "say.py").write_text("for i in range(60): print('AXES: New login failure', i)\nfor i in range(30): print(f'ERROR: test_{i} (shop.Tests)')\nfor i in range(60): print('File x, line', i)\nraise SystemExit(1)\n")
+        self.write(f"a | quick | * | . | {sys.executable} say.py\n"); o = self.check("full")[1]; self.assertIn("ERROR: test_0 (", o); self.assertIn("5 more like these", o); self.assertNotIn("AXES", o)
     def test_only(self):
         self.write(self.TWO); self.assertIn("2 passed", self.check("full", "--only", "api")[1]); self.assertIn("1 passed", self.check("quick", "--only", "web:a")[1])
         c, o = self.check("full", "--only", "nope"); self.assertEqual(c, 2); self.assertIn("No check called nope", o)
@@ -57,6 +75,22 @@ class Check(unittest.TestCase):
         for text, why in (("a | quick | * | .\n", "line 1"), ("a | fast | * | . | true\n", "line 1"), ("a | quick | * | gone | true\n", "no folder"), ("a | quick | * | . | true\na | full | * | . | true\n", "twice")):
             self.write(text); c, o = self.check("full"); self.assertEqual(c, 2); self.assertIn(why, o)
         (self.d / "checks.txt").unlink(); self.assertEqual(self.check("full")[0], 2)
+
+class Venv(unittest.TestCase):
+    """With a pretend Python whose pip only notes that it was asked."""
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup); self.d = pathlib.Path(t.name); self.python = self.d / "python"
+        self.python.write_text(f'#!/bin/sh\ncase "$1 $2" in -V*) echo 3;; "-m venv") mkdir -p "$3/bin"; cp "$0" "$3/bin/python";; "-m pip") echo x >> {self.d}/installs; sleep 0.5; [ ! -f {self.d}/broken ];; esac\n'); self.python.chmod(0o755)
+        (self.d / "dev.txt").write_text("-r base.txt\npytest\n"); (self.d / "base.txt").write_text("django\n")
+    def start(self): return subprocess.Popen([str(KIT / "bin/venv"), "dev.txt", "true"], cwd=self.d, env=os.environ | {"HOME": str(self.d), "VENV_PYTHON": str(self.python)}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    def installs(self): return len((self.d / "installs").read_text().split())
+    def test_made_once_and_again_when_a_file_it_pulls_in_changes(self):
+        for p in [self.start(), self.start()]: self.assertEqual(p.wait(10), 0, p.stdout.read())
+        self.assertEqual(self.installs(), 1); (self.d / "base.txt").write_text("django\nredis\n"); self.assertEqual(self.start().wait(10), 0); self.assertEqual(self.installs(), 2)
+    def test_a_failed_install_keeps_nobody_waiting(self):
+        (self.d / "broken").touch(); t = time.time()
+        for p in [self.start(), self.start()]: self.assertNotEqual(p.wait(10), 0)
+        self.assertLess(time.time() - t, 6)
 
 class Cloud(Check):
     """With a pretend GitHub: a bare repo to push to, and a gh that answers from files."""
@@ -70,6 +104,14 @@ class Cloud(Check):
     def test_never_from_main(self): self.commit(); c, o = self.check("cloud"); self.assertEqual(c, 2); self.assertIn("work branch", o); self.assertEqual(self.pushed(), "")
     def test_never_with_unsaved_changes(self): self.commit("work"); (self.d / "x").write_text("x"); c, o = self.check("cloud"); self.assertEqual(c, 2); self.assertIn("uncommitted", o); self.assertEqual(self.pushed(), "")
     def test_never_a_mac_without_asking(self): self.flow.write_text("jobs:\n  a:\n    runs-on: macos-latest\n"); self.commit("work"); c, o = self.check("cloud"); self.assertEqual(c, 2); self.assertIn("--allow-mac", o); self.assertEqual(self.pushed(), "")
+    def test_a_mac_is_seen_however_it_is_written(self):
+        self.commit("work"); self.said("success")
+        for how, seen in (("runs-on:\n      - macos-latest", 1), ("strategy: { matrix: { include: [{ os: windows-2025 }] } }", 1), ("steps:\n      - os: macos-15", 1), ("runs-on: ubuntu-latest # not macos-latest", 0), ("if: runner.os == 'macOS'", 0)):
+            self.flow.write_text(f"jobs:\n  a:\n    {how}\n"); self.commit(); self.assertEqual(self.check("cloud")[0], 2 if seen else 0, how)
+    def test_never_a_branch_that_releases(self):
+        self.commit("v1"); self.said("success")
+        for name, ok in (("v1", 0), ("release/2.0", 0), ("production", 0), ("v2-redesign", 1), ("live-search", 1)): git(self.d, "checkout", "-qB", name); self.assertEqual(self.check("cloud")[0], 0 if ok else 2, name)
+        self.assertNotIn("v1", self.pushed())
     def test_a_pass_and_a_failure(self):
         self.commit("work"); self.said("success"); c, o = self.check("cloud"); self.assertEqual(c, 0, o); self.assertIn("All passed", o); self.assertIn("work", self.pushed()); self.assertNotIn("main", self.pushed())
         z = "2026-12-26T00:00:00.1Z "

@@ -1,3 +1,5 @@
 # name | when | files it depends on | folder | command
-command | quick | bin/*, tests/test_check.py | . | python3 -m unittest discover -s tests
+command:local | quick | bin/*, tests/test_check.py | tests | python3 -m unittest test_check.Check
+command:venv  | quick | bin/*, tests/test_check.py | tests | python3 -m unittest test_check.Venv
+command:cloud | quick | bin/*, tests/test_check.py | tests | python3 -m unittest test_check.Cloud
 smoke   | quick | smoke/*, tests/smoke.test.mjs | . | node --test tests/smoke.test.mjs

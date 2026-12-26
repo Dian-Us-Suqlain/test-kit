@@ -7,21 +7,26 @@
   check list             what checks.txt holds
 
   --only a,b   only these checks or groups ("web" is every check named web:...)
-  --jobs N     how many at once        --timeout S   the most seconds for one check
+  --jobs N     how many at once        --timeout S   the most seconds for any check (else 900, or its own minutes)
 """
 import argparse, concurrent.futures as cf, fnmatch, json, os, pathlib, re, shutil, signal, subprocess, sys, threading, time
 
 SETTLE = float(os.environ.get("CHECK_SETTLE", 20))  # seconds in which GitHub may still start a second workflow
 SKIP = 77  # a command that can't run here exits with 77 and says why on its last line
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-TROUBLE = re.compile(r"error|fail|✘|✗|✖|×|assert|expected|received|traceback|exception|not ok|panic", re.I)
+# What to show of a long failure, best first: failing tests and compiler errors, then errors, which a passing test may log too, then anything like it
+TROUBLE = [re.compile(r) for r in (
+    r"\s*((ERROR|FAIL): \S|FAIL(ED)? |--- FAIL|not ok |[✘✗✖×] )|.*(\berror TS\d+|:\d+: (fatal )?error: )",
+    r"\s*(E {2,}\S|panic: |([\w.]*(Error|Exception)|error)(\[\w+\])?: )",
+    r"(?i).*(error|fail|assert|expected|received|traceback|exception|panic)")]
+RELEASES = re.compile(r"v\d+(\.\w+)*|(live|stable|staging|gh-pages)|(releases?|prod|production|deploy)([/-].*)?", re.I)  # branches that may publish something
 LOCKS = ("checks.txt", "package-lock.json", "requirements*.txt", "Package.resolved")
 KIT = pathlib.Path(__file__).resolve().parent.parent  # commands can use $KIT
 running, stopping = set(), threading.Event()
 
 
 def sh(*cmd, cwd=None):
-    r = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    r = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
     return r.returncode, r.stdout.strip(), r.stderr.strip()
 
 
@@ -39,12 +44,12 @@ def load(root):
         if not line or line.startswith("#"): continue
         if set(line) == {"-"}: stages.append([]); continue
         part = [p.strip() for p in line.split("|", 4)]
-        if len(part) != 5 or not all(part) or part[1] not in ("quick", "full"):
-            stop(f"checks.txt line {n}: expected  name | quick or full | files | folder | command")
+        lane = re.fullmatch(r"(quick|full)(?:\s+([1-9]\d*))?", part[1]) if len(part) == 5 and all(part) else None
+        if not lane: stop(f"checks.txt line {n}: expected  name | quick or full, and the most minutes if over 15 | files | folder | command")
         if part[0] in names: stop(f"checks.txt line {n}: the name {part[0]} is used twice")
         names.add(part[0])
         if not (root / part[3]).is_dir(): stop(f"checks.txt line {n}: no folder {part[3]}")
-        stages[-1].append(dict(name=part[0], lane=part[1], files=[f.strip() for f in part[2].split(",")], cwd=root / part[3], cmd=part[4]))
+        stages[-1].append(dict(name=part[0], lane=lane[1], limit=int(lane[2] or 0) * 60, files=[f.strip() for f in part[2].split(",")], cwd=root / part[3], cmd=part[4]))
     return [s for s in stages if s]
 
 
@@ -55,9 +60,10 @@ def changed(root):
         code, out, _ = sh("git", "merge-base", "HEAD", ref, cwd=root)
         if code == 0: base = out; break
     if not base: return None
-    a, b = sh("git", "diff", "--name-only", "--no-renames", "--relative", base, cwd=root), sh("git", "ls-files", "--others", "--exclude-standard", cwd=root)
+    # -z: without it git writes a name such as café.ts with quotes and codes
+    a, b = sh("git", "diff", "-z", "--name-only", "--no-renames", "--relative", base, cwd=root), sh("git", "ls-files", "-z", "--others", "--exclude-standard", cwd=root)
     if a[0] or b[0]: return None
-    return sorted(set(a[1].splitlines() + b[1].splitlines()))
+    return sorted({f for f in (a[1] + "\0" + b[1]).split("\0") if f})
 
 
 def touches(check, files):
@@ -77,9 +83,23 @@ def kill(p):
             time.sleep(0.05)
 
 
-def run(check, logs, limit):
+def folder(base):
+    """This run's own log folder. Those of finished runs go; another run may still be writing in its own."""
+    for old in base.glob("run-*-*"):
+        try: os.kill(int(old.name.rsplit("-", 1)[1]), 0)
+        except (ProcessLookupError, ValueError): shutil.rmtree(old, ignore_errors=True)
+        except PermissionError: pass
+    logs = base / f"run-{time.strftime('%Y%m%d%H%M%S')}-{os.getpid()}"
+    logs.mkdir(parents=True); return logs
+
+
+def run(check, logs, most):
     log, t = logs / (re.sub(r"[^\w.-]", "-", check["name"]) + ".log"), time.time()
     if stopping.is_set(): return dict(check, result="SKIP", why="stopped", secs=0, log=log)
+    limit = min(filter(None, (check["limit"], most)), default=900)
+    # On GitHub: end in time to say which check hung, before the whole job is cut off
+    if os.environ.get("CHECK_UNTIL"): limit = min(limit, int(float(os.environ["CHECK_UNTIL"]) - t))
+    if limit < 1: return dict(check, result="SKIP", why="no time was left", secs=0, log=log)
     with open(log, "wb") as f:
         p = subprocess.Popen(["bash", "-o", "pipefail", "-c", check["cmd"]], cwd=check["cwd"], stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True, env={**os.environ, "KIT": str(KIT)})
         running.add(p)
@@ -94,9 +114,11 @@ def run(check, logs, limit):
 def decisive(lines, most=40):
     """The lines that say what went wrong, without the thousands that don't."""
     if len(lines) <= most: return lines
-    tail = lines[-15:]
-    hits = [l for l in lines[:-15] if TROUBLE.search(l)][: most - 15]
-    return hits + ["   ..."] + tail
+    head, tail, room = lines[:-15], lines[-15:], most - 15
+    best = [next((n for n, r in enumerate(TROUBLE) if r.match(l)), 9) for l in head]
+    hits = sorted((i for i in range(len(head)) if best[i] < 9), key=lambda i: best[i])[:room]
+    more = best.count(0) - room
+    return [head[i] for i in sorted(hits)] + [f"   ... and {more} more like these" if more > 0 else "   ..."] + tail
 
 
 def local(root, a):
@@ -117,14 +139,14 @@ def local(root, a):
     stages = [[c for c in s if pick(c)] for s in stages]
     if not any(stages): print("No quick check covers what changed. Left for `check full`: " + ", ".join(left)); return 0
     ci = bool(os.environ.get("CI"))
-    logs = pathlib.Path(os.environ.get("CHECK_LOGS") or pathlib.Path.home() / ".cache/test-kit" / re.sub(r"[^\w.-]", "-", str(root).strip("/"))[-90:])
-    shutil.rmtree(logs, ignore_errors=True); logs.mkdir(parents=True)
+    logs = folder(pathlib.Path(os.environ.get("CHECK_LOGS") or pathlib.Path.home() / ".cache/test-kit" / re.sub(r"[^\w.-]", "-", str(root).strip("/"))[-90:]))
     jobs, start, done = a.jobs or (os.cpu_count() if ci else max(1, min(3, (os.cpu_count() or 2) // 2))), time.time(), []
     def end(*_):
         stopping.set()
         for p in list(running): kill(p)
         os._exit(130)
     signal.signal(signal.SIGINT, end); signal.signal(signal.SIGTERM, end)
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN: signal.signal(signal.SIGHUP, end)  # a closed window; nohup still works
     with cf.ThreadPoolExecutor(jobs) as pool:
         for stage in stages:
             for f in cf.as_completed([pool.submit(run, c, logs, a.timeout) for c in stage]):
@@ -132,7 +154,7 @@ def local(root, a):
                 print(f"{r['result']}  {r['name']:18} {r['secs']:6.1f} s" + (f"  {r['why']}" if r["why"] else ""), flush=True)
     bad = [r for r in done if r["result"] == "FAIL" or (ci and r["result"] == "SKIP")]
     for r in bad:
-        print(f"\n--- {r['name']}: {r['cmd']}\n" + "\n".join(l[:300] for l in decisive(r.get("lines", []))) + f"\n(all of it: {r['log']})")
+        print(f"\n--- {r['name']}: {r['cmd']}\n" + "\n".join(l[:300] for l in decisive(r.get("lines", []))) + (f"\n(all of it: {r['log']})" if r.get("lines") else ""))
     n = {k: sum(r["result"] == k for r in done) for k in ("PASS", "FAIL", "SKIP")}
     line = f"{n['PASS']} passed, {n['FAIL']} failed" + (f", {n['SKIP']} not run" if n["SKIP"] else "") + f" in {time.time() - start:.0f} s"
     print("\n" + line + (". Left for `check full`: " + ", ".join(left) if left else ""))
@@ -158,6 +180,12 @@ def told(log):
     return jobs
 
 
+def costly(flow):
+    """Whether a workflow names a Mac or Windows runner, however it is written. Comments and questions about runner.os don't count."""
+    lines = (re.sub(r"(^|\s)#.*", "", l) for l in flow.read_text(errors="replace").splitlines())
+    return any(re.search(r"\b(macos|windows)\b", l, re.I) and "runner.os" not in l for l in lines)
+
+
 def cloud(root, a):
     if not shutil.which("gh"): stop("`check cloud` needs the GitHub command line tool, gh.")
     code, branch, _ = sh("git", "symbolic-ref", "--short", "HEAD", cwd=root)
@@ -166,11 +194,12 @@ def cloud(root, a):
     if code: stop("GitHub didn't answer: " + err)
     repo = json.loads(out)
     if branch in (repo["defaultBranchRef"]["name"], "main", "master"): stop(f"This is {branch}. Pushing it can release something, so `check cloud` only works on a work branch.")
+    if RELEASES.fullmatch(branch): stop(f"{branch} sounds like a branch that releases something, so `check cloud` won't push it. Use a work branch with another name.")
     if sh("git", "status", "--porcelain", cwd=root)[1]: stop("There are uncommitted changes, and GitHub would test without them. Commit them to this work branch first.")
     flows = list((root / ".github/workflows").glob("*.y*ml"))
     if not flows: stop("This project has no GitHub workflow yet. See the test-kit README.")
-    if repo["visibility"] != "PUBLIC" and not a.allow_mac and any(re.search(r"^\s*(runs-on|os):.*(macos|windows)", f.read_text(), re.M | re.I) for f in flows):
-        stop("A workflow here uses a Mac or Windows runner, which uses up a private repo's free allowance quickly. Add --allow-mac if that is meant.")
+    if repo["visibility"] != "PUBLIC" and not a.allow_mac and any(map(costly, flows)):
+        stop("A workflow here names a Mac or Windows runner, and that uses up a private repo's free allowance quickly. Add --allow-mac if that is meant.")
     sha = sh("git", "rev-parse", "HEAD", cwd=root)[1]
     code, _, err = sh("git", "push", "-u", "origin", f"HEAD:refs/heads/{branch}", cwd=root)
     if code: stop("The push was refused:\n" + err, 1)
@@ -198,7 +227,7 @@ def cloud(root, a):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("mode", choices=["quick", "full", "cloud", "list"]); p.add_argument("--only", default="")
-    p.add_argument("--jobs", type=int, default=0); p.add_argument("--timeout", type=int, default=900)
+    p.add_argument("--jobs", type=int, default=0); p.add_argument("--timeout", type=int, default=0)
     p.add_argument("--wait", type=int, default=1800); p.add_argument("--allow-mac", action="store_true")
     a = p.parse_args()
     here = pathlib.Path.cwd().resolve()

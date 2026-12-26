@@ -5,18 +5,31 @@ set -e
 req="$1"; shift
 [ -f "$req" ] || { echo "No file $req"; exit 2; }
 base="${VENV_PYTHON:-python3}"
-key=$( { "$base" -V; cat "$req"; } | (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-16)
+# The file and the ones it pulls in with -r or -c: a change in any of them needs another setup
+whole() {
+  [ -f "$1" ] || return 0
+  case "$seen" in *"|$1|"*) return 0;; esac; seen="$seen|$1|"
+  cat "$1"
+  sed -nE 's/^[[:space:]]*(-r|-c|--requirement|--constraint)[[:space:]=]*([^[:space:]#]+).*/\2/p' "$1" | while read -r f; do
+    case "$f" in /*) whole "$f";; *) whole "$(dirname "$1")/$f";; esac
+  done
+}
+key=$( { "$base" -V; whole "$req"; } | (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-16)
 dir="$HOME/.cache/test-kit/venv/$key"
-if [ ! -f "$dir/ready" ]; then
-  # Two checks may ask at the same moment: the first one makes it, the other waits
-  mkdir -p "$(dirname "$dir")"
+mkdir -p "$(dirname "$dir")"; n=0
+# Two checks may ask at the same moment: one makes it and the other waits. If the first fails, the next one tries
+while [ ! -f "$dir/ready" ]; do
   if mkdir "$dir.making" 2>/dev/null; then
-    trap 'rm -rf "$dir.making"' EXIT; trap 'exit 130' INT TERM
-    rm -rf "$dir"; "$base" -m venv "$dir"
-    "$dir/bin/python" -m pip install -q --disable-pip-version-check -r "$req"
-    touch "$dir/ready"; rmdir "$dir.making"; trap - EXIT
+    trap 'rm -rf "$dir.making"' EXIT; trap 'exit 130' INT TERM HUP
+    if [ ! -f "$dir/ready" ]; then # it may have been finished a moment ago
+      rm -rf "$dir"; "$base" -m venv "$dir"
+      "$dir/bin/python" -m pip install -q --disable-pip-version-check -r "$req"
+      touch "$dir/ready"
+    fi
+    rmdir "$dir.making"; trap - EXIT INT TERM HUP
   else
-    n=0; while [ ! -f "$dir/ready" ]; do n=$((n+1)); [ $n -lt 300 ] || { echo "Waited 5 minutes for $dir. If nothing is making it, delete $dir.making"; exit 1; }; sleep 1; done
+    n=$((n+1)); [ $n -lt 300 ] || { echo "Waited 5 minutes for $dir. If nothing is making it, delete $dir.making"; exit 1; }
+    sleep 1
   fi
-fi
+done
 PATH="$dir/bin:$PATH" VIRTUAL_ENV="$dir" exec "$@"

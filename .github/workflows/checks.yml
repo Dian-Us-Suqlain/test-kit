@@ -12,7 +12,7 @@ on:
       browsers: { type: string, default: "", description: "Playwright browsers: chromium, webkit, firefox" }
       setup: { type: string, default: "", description: "Commands to run before the checks" }
       env: { type: string, default: "", description: "Lines of NAME=value for the checks. Never a secret: use test values" }
-      evidence: { type: string, default: "", description: "Files to keep for three days when a check fails, such as test-results" }
+      evidence: { type: string, default: "", description: "Files to keep for three days when a check fails, such as test-results. The full logs are always kept then" }
       minutes: { type: number, default: 15 }
       kit: { type: string, default: "v1", description: "Version of the test kit" }
 permissions:
@@ -22,6 +22,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.minutes }}
     steps:
+      - name: Start
+        id: start
+        env: { MINUTES: "${{ inputs.minutes }}", ONLY: "${{ inputs.only }}" }
+        run: |
+          # `check` ends 90 seconds before the job would be cut off, so it can still say which check hung
+          echo "CHECK_UNTIL=$(( $(date +%s) + MINUTES * 60 - 90 ))" >> "$GITHUB_ENV"
+          # Several jobs of one run may fail, and each keeps its own evidence
+          echo "evidence=evidence-$(printf %s "${ONLY:-all}" | tr -c 'A-Za-z0-9' '-')-$RANDOM" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
         with: { fetch-depth: 0, persist-credentials: false }
       - uses: actions/checkout@v7
@@ -78,8 +86,15 @@ jobs:
         env: { SETUP: "${{ inputs.setup }}" }
         run: bash -eo pipefail -c "$SETUP"
       - name: Checks
-        env: { ONLY: "${{ inputs.only }}" }
+        env: { ONLY: "${{ inputs.only }}", CHECK_LOGS: "${{ runner.temp }}/check-logs" }
         run: python3 "$RUNNER_TEMP/test-kit/bin/check" full --only "$ONLY"
-      - if: failure() && inputs.evidence != ''
+      - if: failure()
+        name: Keep the full logs and the evidence
         uses: actions/upload-artifact@v7
-        with: { name: "evidence-${{ github.job }}-${{ strategy.job-index }}-${{ hashFiles('checks.txt') }}", path: "${{ inputs.evidence }}", retention-days: 3, if-no-files-found: ignore }
+        with:
+          name: ${{ steps.start.outputs.evidence }}
+          path: |
+            ${{ runner.temp }}/check-logs
+            ${{ inputs.evidence }}
+          retention-days: 3
+          if-no-files-found: ignore
